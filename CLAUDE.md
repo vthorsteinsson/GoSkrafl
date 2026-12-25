@@ -14,6 +14,7 @@ GoSkrafl is a concurrent crossword game engine and auto-playing robot written in
 - `go run main/main.go -d sowpods -n 5` - Run 5 games with SOWPODS dictionary
 - `go run main/main.go -s` - Run as HTTP server on port 8080
 - `go test` - Run tests
+- `go run ./cmd/check-riddles <file or ->` - Check stored riddles (JSON export) against the current dictionary; run it after a vocabulary change (see RIDDLE_GENERATOR.md, section 15)
 
 ### Testing
 - `go test` - Run all tests
