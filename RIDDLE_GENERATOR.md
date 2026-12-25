@@ -525,3 +525,35 @@ schedule:
 - Riddle difficulty levels (easy/medium/hard)
 - Theme-based riddles (holidays, events)
 - User feedback integration for quality improvement
+
+## 15. Checking Stored Riddles
+
+A riddle is stored with its best move and that move's score, as the vocabulary stood on the day the riddle was generated. A later vocabulary change can make both wrong: a word that has been added can beat the stored solution, and the solution's own word can have been removed. `cmd/check-riddles` replays stored riddles with the current dictionary and move generator and reports those that no longer hold. Run it after every vocabulary change, on the riddles that are still to come.
+
+The command does not read a database. It takes the riddles as JSON, from a file or from standard input (`-`): an array of objects with the keys `date`, `locale` and `riddle`, where `riddle` is the stored riddle, as an object or as the JSON text of one (the `riddle_json` value as it is stored).
+
+```bash
+# The riddles from today on, straight from PostgreSQL
+psql "$DATABASE_URL" -At -c "select json_agg(json_build_object(
+  'date', date, 'locale', locale, 'riddle', riddle_json)) from riddles" \
+  | go run ./cmd/check-riddles -
+
+# Every riddle in an exported file, listing the sound ones too
+go run ./cmd/check-riddles -all -v riddles.json
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `-from` | today (UTC) | Check the riddles from this date on |
+| `-to` | none | Check the riddles up to and including this date |
+| `-all` | false | Check every riddle in the input, whatever its date |
+| `-board-type` | "standard" | Board type of the riddles |
+| `-v` | false | List every riddle, not only those that fail |
+
+A riddle fails when its stored solution is beaten by another move, is tied with another move, scores differently from the stored score, or is no longer a valid move. The exit status is 0 if every riddle checked is sound, 1 if any fails, and 2 if the input could not be read.
+
+Moves that lay the same letters on the same squares and differ only in which tile is a blank are the same play to a player. They do not count as tied with one another, but a solution that scores more with its blank on another square is reported as beaten.
+
+A failure on a date in the past does not by itself mean that the riddle was wrong on its day: the vocabulary may have changed since. To judge a past riddle, check it with the dictionary and move generator of the day it was generated.
+
+The check itself is `CheckRiddle` in `riddlecheck.go`.
