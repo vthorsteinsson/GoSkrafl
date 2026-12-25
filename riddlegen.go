@@ -16,6 +16,8 @@ import (
 
 // RiddleGeneratorConfig holds configuration for the batch riddle generator
 type RiddleGeneratorConfig struct {
+	// ProjectID and Namespace name the Datastore that NewRiddleGenerator
+	// stores in; a generator that is given its store does not use them
 	ProjectID     string
 	Namespace     string
 	Workers       int
@@ -23,12 +25,20 @@ type RiddleGeneratorConfig struct {
 	NumCandidates int
 	MinScore      int
 	DryRun        bool
+	// Overwrite replaces the riddles that exist for dates still to come.
+	// Without it, a date and locale that has a riddle is skipped. The
+	// riddle of today or of an earlier date is never replaced: it has
+	// been shown to players, and their results refer to it.
+	Overwrite bool
 }
 
 // RiddleGenerator orchestrates batch riddle generation
 type RiddleGenerator struct {
-	config   RiddleGeneratorConfig
-	client   *DatastoreClient
+	config RiddleGeneratorConfig
+	// store is nil when nothing is to be stored (a dry run)
+	store RiddleStore
+	// today returns the current date (UTC) as YYYY-MM-DD
+	today    func() string
 	stats    *BatchStats
 	statsMux sync.Mutex
 }
@@ -38,6 +48,7 @@ type BatchStats struct {
 	TotalAttempted int
 	TotalGenerated int
 	TotalReplaced  int
+	TotalSkipped   int
 	TotalFailed    int
 	ByLocale       map[string]*LocaleStats
 	StartTime      time.Time
@@ -51,6 +62,7 @@ type LocaleStats struct {
 	Attempted      int
 	Generated      int
 	Replaced       int
+	Skipped        int
 	Failed         int
 	TotalScore     int
 	TotalBingos    int
@@ -69,35 +81,47 @@ type GenerationResult struct {
 	Riddle   *Riddle
 	Stats    *Stats
 	Replaced bool
-	Error    error
+	// Skipped is the reason why no riddle was generated for the job,
+	// or empty if one was
+	Skipped string
+	Error   error
 }
 
-// NewRiddleGenerator creates a new batch riddle generator
+// NewRiddleGenerator creates a new batch riddle generator that stores its
+// riddles in Datastore. In a dry run it connects to no store.
 func NewRiddleGenerator(config RiddleGeneratorConfig) (*RiddleGenerator, error) {
-	var client *DatastoreClient
-	var err error
-
-	if !config.DryRun {
-		client, err = NewDatastoreClient(config.ProjectID, config.Namespace)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create datastore client: %w", err)
-		}
+	if config.DryRun {
+		return NewRiddleGeneratorWithStore(config, nil), nil
 	}
+	client, err := NewDatastoreClient(config.ProjectID, config.Namespace)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create datastore client: %w", err)
+	}
+	return NewRiddleGeneratorWithStore(config, client), nil
+}
 
+// NewRiddleGeneratorWithStore creates a batch riddle generator that keeps
+// its riddles in the given store, for instance that of the riddlepg
+// package. With a nil store, or in a dry run, nothing is stored.
+func NewRiddleGeneratorWithStore(config RiddleGeneratorConfig, store RiddleStore) *RiddleGenerator {
+	if config.DryRun {
+		store = nil
+	}
 	return &RiddleGenerator{
 		config: config,
-		client: client,
+		store:  store,
+		today:  func() string { return time.Now().UTC().Format("2006-01-02") },
 		stats: &BatchStats{
 			ByLocale:       make(map[string]*LocaleStats),
 			RejectionStats: &Stats{},
 		},
-	}, nil
+	}
 }
 
 // Close closes the generator and its resources
 func (rg *RiddleGenerator) Close() error {
-	if rg.client != nil {
-		return rg.client.Close()
+	if rg.store != nil {
+		return rg.store.Close()
 	}
 	return nil
 }
@@ -121,8 +145,17 @@ func (rg *RiddleGenerator) GenerateForDateRange(startDate, endDate time.Time, lo
 	days := int(endDate.Sub(startDate).Hours()/24) + 1
 	fmt.Printf("\nGenerating riddles for %s to %s (%d days)\n",
 		startDate.Format("2006-01-02"), endDate.Format("2006-01-02"), days)
-	fmt.Printf("Locales: %v, Workers: %d, Time limit: %ds per riddle\n\n",
+	fmt.Printf("Locales: %v, Workers: %d, Time limit: %ds per riddle\n",
 		locales, rg.config.Workers, int(rg.config.TimeLimit.Seconds()))
+	if rg.store == nil {
+		fmt.Printf("Dry run: the riddles are not stored\n\n")
+	} else {
+		existing := "kept"
+		if rg.config.Overwrite {
+			existing = "replaced, except those of today and earlier dates"
+		}
+		fmt.Printf("Storing in: %v\nExisting riddles are %v\n\n", rg.store.Describe(), existing)
+	}
 
 	// Create worker pool
 	jobChan := make(chan GenerationJob, totalJobs)
@@ -155,6 +188,10 @@ func (rg *RiddleGenerator) GenerateForDateRange(startDate, endDate time.Time, lo
 	rg.stats.EndTime = time.Now()
 	rg.printSummary()
 
+	if rg.stats.TotalFailed > 0 {
+		return fmt.Errorf("%d of %d riddles could not be generated or stored",
+			rg.stats.TotalFailed, totalJobs)
+	}
 	return nil
 }
 
@@ -189,13 +226,26 @@ func (rg *RiddleGenerator) generateForDateLocale(job GenerationJob) GenerationRe
 	dateStr := job.Date.Format("2006-01-02")
 	result := GenerationResult{Job: job}
 
-	// Check if riddle already exists (to track replacements)
-	var existingRiddle *RiddleModel
-	if rg.client != nil {
-		ctx := context.Background()
-		existingRiddle, _ = rg.client.GetRiddle(ctx, dateStr, job.Locale)
+	// A riddle that exists is kept, unless the configuration asks for
+	// riddles to be replaced and the riddle's date is still to come
+	if rg.store != nil {
+		existingRiddle, err := rg.store.GetRiddle(context.Background(), dateStr, job.Locale)
+		if err != nil {
+			result.Error = fmt.Errorf("cannot tell whether a riddle exists: %w", err)
+			return result
+		}
+		if existingRiddle != nil {
+			if dateStr <= rg.today() {
+				result.Skipped = "a riddle exists, and its date has come"
+				return result
+			}
+			if !rg.config.Overwrite {
+				result.Skipped = "a riddle exists"
+				return result
+			}
+			result.Replaced = true
+		}
 	}
-	result.Replaced = existingRiddle != nil
 
 	// Get DAWG and tileset for locale
 	dawg, tileSet, err := decodeLocale(job.Locale, "standard")
@@ -232,8 +282,8 @@ func (rg *RiddleGenerator) generateForDateLocale(job GenerationJob) GenerationRe
 
 	result.Riddle = riddle
 
-	// Save to Datastore if not dry-run
-	if !rg.config.DryRun && rg.client != nil {
+	// Store the riddle, unless this is a dry run
+	if rg.store != nil {
 		model := &RiddleModel{}
 		if err := model.SetFromRiddle(riddle); err != nil {
 			result.Error = fmt.Errorf("failed to convert riddle: %w", err)
@@ -241,7 +291,7 @@ func (rg *RiddleGenerator) generateForDateLocale(job GenerationJob) GenerationRe
 		}
 
 		ctx := context.Background()
-		if err := rg.client.SaveRiddle(ctx, model, dateStr, job.Locale); err != nil {
+		if err := rg.store.SaveRiddle(ctx, model, dateStr, job.Locale); err != nil {
 			result.Error = fmt.Errorf("failed to save riddle: %w", err)
 			return result
 		}
@@ -288,7 +338,10 @@ func (rg *RiddleGenerator) updateStats(result GenerationResult) {
 		rg.stats.RejectionStats.TiedBestMoves += result.Stats.TiedBestMoves
 	}
 
-	if result.Error != nil {
+	if result.Skipped != "" {
+		localeStats.Skipped++
+		rg.stats.TotalSkipped++
+	} else if result.Error != nil {
 		localeStats.Failed++
 		rg.stats.TotalFailed++
 		// Track failure reason
@@ -336,7 +389,9 @@ func (rg *RiddleGenerator) printProgress(result GenerationResult, processed, tot
 		progressStr += "[DRY-RUN] "
 	}
 
-	if result.Error != nil {
+	if result.Skipped != "" {
+		fmt.Printf("%sSkipped (%v)\n", progressStr, result.Skipped)
+	} else if result.Error != nil {
 		fmt.Printf("%sFailed (%v)\n", progressStr, result.Error)
 	} else {
 		riddle := result.Riddle
@@ -370,6 +425,9 @@ func (rg *RiddleGenerator) printSummary() {
 		if stats.Replaced > 0 {
 			fmt.Printf("  - Replaced: %d existing riddles\n", stats.Replaced)
 		}
+		if stats.Skipped > 0 {
+			fmt.Printf("  - Skipped: %d dates that have a riddle\n", stats.Skipped)
+		}
 		if stats.Failed > 0 {
 			fmt.Printf("  - Failed: %d\n", stats.Failed)
 			if len(stats.FailureReasons) > 0 {
@@ -394,8 +452,8 @@ func (rg *RiddleGenerator) printSummary() {
 		}
 	}
 
-	fmt.Printf("\nTotal: %d riddles generated, %d failed\n",
-		rg.stats.TotalGenerated, rg.stats.TotalFailed)
+	fmt.Printf("\nTotal: %d riddles generated, %d skipped, %d failed\n",
+		rg.stats.TotalGenerated, rg.stats.TotalSkipped, rg.stats.TotalFailed)
 	
 	// Print rejection statistics
 	if rg.stats.RejectionStats != nil && rg.stats.RejectionStats.Attempts > 0 {

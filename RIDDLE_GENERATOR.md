@@ -1,70 +1,105 @@
-# Riddle Generator for Google Cloud Datastore
+# Riddle Generator
 
-This document specifies the design and implementation plan for a Go program that generates riddles in bulk and stores them in Google Cloud Datastore for use by the Netskrafl/Gáta Dagsins (Riddle of the Day) feature.
+This document describes the Go program that generates riddles in bulk and stores them for the Netskrafl/Gáta Dagsins (Riddle of the Day) feature. The riddles go into the `riddles` table of a Netskrafl backend's PostgreSQL database, which is where the backends read them. The program was written for Google Cloud Datastore, where the backends kept their riddles before; it can still write there (`-store datastore`), and the sections on Datastore below describe that.
 
 ## 1. Overview
 
 The riddle generator is a command-line utility that:
 - Generates high-quality crossword riddles for a specified date range
-- Stores riddles in Google Cloud Datastore using the same schema as Netskrafl
+- Stores riddles in PostgreSQL (or in Google Cloud Datastore) using the same schema as Netskrafl
 - Supports multiple locales per date (Icelandic, English, Polish, Norwegian)
 - Provides options for dry-run and quality thresholds
 - Integrates with Google Cloud authentication
-- Automatically overwrites existing riddles when regenerating
+- Keeps the riddles that exist: a date that has a riddle is skipped, unless `-overwrite` is given, and the riddle of today or of an earlier date is never replaced
 
 ## 2. Command-Line Interface
 
 ### Usage
+
+The program is `cmd/gen-riddles`. It takes the connection URL of the database from the `-database-url` flag or the `DATABASE_URL` environment variable, and says which database it writes to before it starts.
+
 ```bash
 # Generate riddles for a date range for a single locale
-./main -generate-riddles -start-date 2025-01-01 -end-date 2025-12-31 -locale is_IS
+DATABASE_URL='postgresql://user:password@host:5432/database?sslmode=require' \
+  go run ./cmd/gen-riddles -start-date 2027-02-01 -end-date 2027-02-28 -locale is_IS
 
 # Generate riddles for multiple locales (comma-separated)
-./main -generate-riddles \
-  -start-date 2025-01-01 \
-  -end-date 2025-01-31 \
+go run ./cmd/gen-riddles \
+  -start-date 2027-02-01 \
+  -end-date 2027-02-28 \
   -locale is_IS,en_US,en_GB,pl_PL
 
 # Generate riddles with custom parameters
-./main -generate-riddles \
-  -start-date 2025-01-01 \
-  -end-date 2025-01-31 \
+go run ./cmd/gen-riddles \
+  -start-date 2027-02-01 \
+  -end-date 2027-02-28 \
   -locale en_US \
-  -project-id netskrafl-live \
-  -namespace explo \
   -workers 16 \
   -time-limit 30 \
   -candidates 100 \
   -min-score 50
 
-# Dry run to test without writing to database
-./main -generate-riddles \
-  -start-date 2025-01-01 \
-  -end-date 2025-01-07 \
+# Dry run: generate, but connect to no database and store nothing
+go run ./cmd/gen-riddles \
+  -start-date 2027-02-01 \
+  -end-date 2027-02-07 \
   -locale is_IS,en_US \
   -dry-run
+
+# Replace the riddles that exist for dates still to come
+go run ./cmd/gen-riddles -start-date 2027-02-01 -end-date 2027-02-28 -overwrite
+
+# Store in Datastore, as before the backends moved to PostgreSQL
+go run ./cmd/gen-riddles \
+  -start-date 2027-02-01 \
+  -end-date 2027-02-28 \
+  -store datastore \
+  -project-id my-gcp-project
 ```
+
+A run can be repeated: the dates that already have a riddle are skipped, so a run that was interrupted, or in which some riddles failed, is completed by running the same command again. The program exits with a non-zero status if a riddle could not be generated or stored.
 
 ### Command-Line Flags
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `-generate-riddles` | bool | false | Enable riddle generation mode |
 | `-start-date` | string | required | Start date in YYYY-MM-DD format |
 | `-end-date` | string | required | End date in YYYY-MM-DD format |
 | `-locale` | string | "is_IS" | Locale(s) for riddle generation (comma-separated for multiple) |
-| `-project-id` | string | env:PROJECT_ID | Google Cloud project ID |
-| `-namespace` | string | "" | Datastore namespace (e.g., "explo") |
+| `-store` | string | "postgres" | Where the riddles are stored: `postgres` or `datastore` |
+| `-database-url` | string | env:DATABASE_URL | PostgreSQL connection URL, for `-store postgres` |
+| `-overwrite` | bool | false | Replace the riddles that exist for dates still to come |
+| `-project-id` | string | env:PROJECT_ID | Google Cloud project ID, for `-store datastore` |
+| `-namespace` | string | "" | Datastore namespace (e.g., "explo"), for `-store datastore` |
 | `-workers` | int | NumCPU | Number of worker goroutines per riddle |
 | `-time-limit` | int | 20 | Time limit in seconds per riddle |
 | `-candidates` | int | 100 | Number of candidates to generate per riddle |
 | `-min-score` | int | 40 | Minimum acceptable best move score |
 | `-dry-run` | bool | false | Test mode without database writes |
-| `-p` | int | 8080 | Port for HTTP server mode |
 
-## 3. Datastore Entity Design
+## 3. Storage
 
-### RiddleModel Entity
+### The riddles table in PostgreSQL
+
+The Netskrafl backend owns the table (its schema migrations create it), and reads the riddle of a day from it by date and locale. The generator does not create or alter the table: when it starts, it checks that the table is there with these columns, and stops if it is not.
+
+| Column | Type | Content |
+|--------|------|---------|
+| `date` | varchar(16), primary key with `locale` | Date in YYYY-MM-DD format |
+| `locale` | varchar(10) | Locale code (e.g., "is_IS") |
+| `riddle_json` | text | Complete riddle as JSON, as returned by the /riddle endpoint |
+| `created` | timestamp with time zone | When the riddle was stored |
+| `version` | integer | Schema version (currently 1) |
+
+A riddle is stored with a single `INSERT ... ON CONFLICT (date, locale) DO UPDATE`, so a date and locale never has more than one riddle. Whether an existing riddle may be replaced is decided before that (`generateForDateLocale` in `riddlegen.go`):
+
+- A date and locale that has a riddle is skipped, and no riddle is generated for it.
+- With `-overwrite`, the riddle of a date that is still to come is replaced.
+- The riddle of today (UTC) or of an earlier date is never replaced. Players have seen it, their results refer to it, and the backend has published it to the clients, which a change of the row does not undo.
+
+The generator writes through the `RiddleStore` interface (`riddlestore.go`). The PostgreSQL store is `riddlepg.Store`, in a package of its own (`riddlepg/`) so that the moves server, which is built from the main package, does not carry a database driver. `DatastoreClient` (below) is the other implementation.
+
+### RiddleModel Entity (Datastore)
 
 The entity stores the complete riddle as a JSON string, matching the format returned by the /riddle endpoint:
 
@@ -297,18 +332,36 @@ Total time: 18m 45s
 - End-to-end generation for single date
 - Batch generation with parallelism
 
-### 8.3 Manual Testing
+### 8.3 Tests of the storing
+
+`riddlestore_test.go` tests which riddles the generator keeps and replaces, with a store in memory. `riddlepg/store_test.go` tests the PostgreSQL store against a real database, and the generator writing through it. That test is skipped unless `RIDDLE_TEST_DATABASE_URL` names a database to use:
+
+```bash
+RIDDLE_TEST_DATABASE_URL='postgresql://user:password@localhost:5432/database' go test ./riddlepg
+```
+
+The test works in a schema of its own (`riddle_test_...`), which it creates and drops again, so it does not touch the tables of the database. Its user must be allowed to create a schema. Use a local database for it.
+
+### 8.4 Manual Testing
 ```bash
 # Test with dry run
-./main -generate-riddles -start-date 2025-01-01 -end-date 2025-01-01 -dry-run
+go run ./cmd/gen-riddles -start-date 2025-01-01 -end-date 2025-01-01 -dry-run
 
 # Test with local Datastore emulator
 gcloud beta emulators datastore start
 export DATASTORE_EMULATOR_HOST=localhost:8081
-./main -generate-riddles -start-date 2025-01-01 -end-date 2025-01-07
+go run ./cmd/gen-riddles -store datastore -start-date 2025-01-01 -end-date 2025-01-07
 ```
 
 ## 9. Authentication and Deployment
+
+### 9.0 PostgreSQL
+
+The connection URL holds the credentials: `postgresql://user:password@host:port/database?sslmode=require`. The user needs `SELECT`, `INSERT` and `UPDATE` on the `riddles` table and nothing else. A URL in SQLAlchemy's form (`postgresql+psycopg2://...`), as the backend's own configuration may have it, is accepted.
+
+The program reads `DATABASE_URL` from the environment, and from `.env.local` if the variable is not set. Prefer to give the URL of a production database with each run, and not to keep it in `.env.local`, where every later run would write to that database. The program prints the database's name, host and user (never the password) before it generates anything; check that line.
+
+The rest of this section is about Datastore.
 
 ### 9.1 Authentication Methods
 
@@ -479,6 +532,7 @@ Add to go.mod:
 ```go
 require (
     cloud.google.com/go/datastore v1.15.0
+    github.com/jackc/pgx/v5 v5.14.0
     github.com/joho/godotenv v1.5.1
     // existing dependencies...
 )

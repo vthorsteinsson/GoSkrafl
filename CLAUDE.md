@@ -18,6 +18,7 @@ GoSkrafl is a concurrent crossword game engine and auto-playing robot written in
 ### Testing
 - `go test` - Run all tests
 - `go test -v` - Run tests with verbose output
+- `RIDDLE_TEST_DATABASE_URL=postgresql://... go test ./riddlepg` - Run the test of the PostgreSQL riddle store, which is skipped without the variable (it works in a schema of its own; see RIDDLE_GENERATOR.md, section 8.3)
 
 ### Server Deployment (Google App Engine)
 - `cd go-app && ./deploy.sh <version>` - Deploy to explo-dev project
