@@ -43,6 +43,7 @@ func ParseKey(key string) (date, locale string) {
 // DatastoreClient handles all Google Cloud Datastore operations
 type DatastoreClient struct {
 	client    *datastore.Client
+	projectID string
 	namespace string
 	kind      string
 }
@@ -57,9 +58,18 @@ func NewDatastoreClient(projectID, namespace string) (*DatastoreClient, error) {
 
 	return &DatastoreClient{
 		client:    client,
+		projectID: projectID,
 		namespace: namespace,
 		kind:      "RiddleModel",
 	}, nil
+}
+
+// Describe says where the riddles are stored
+func (dc *DatastoreClient) Describe() string {
+	if dc.namespace != "" {
+		return fmt.Sprintf("Datastore of project %v, namespace %v, kind %v", dc.projectID, dc.namespace, dc.kind)
+	}
+	return fmt.Sprintf("Datastore of project %v, kind %v", dc.projectID, dc.kind)
 }
 
 // Close closes the Datastore client connection
