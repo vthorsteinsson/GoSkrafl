@@ -128,6 +128,61 @@ func decodeLocale(locale string, boardType string) (*Dawg, *TileSet, error) {
 	return dawg, tileSet, nil
 }
 
+// boardFromRows creates a board of the given type and places on it the
+// tiles described by rows: one string per row and one letter per square,
+// with '.' or ' ' for an empty square and an uppercase letter for a blank
+// tile that has been given that letter. The error texts are worded for
+// the clients of the /moves endpoint.
+func boardFromRows(boardType string, rows []string, tileSet *TileSet) (*Board, error) {
+	if len(rows) != BoardSize {
+		return nil, fmt.Errorf("Invalid board. Must be %v rows.", BoardSize)
+	}
+	board, err := NewBoard(boardType)
+	if err != nil {
+		return nil, fmt.Errorf("Unsupported board type: %v", boardType)
+	}
+	for r, rowString := range rows {
+		row := []rune(rowString)
+		if len(row) != BoardSize {
+			return nil, fmt.Errorf(
+				"Invalid board row (#%v). Must be %v characters long.",
+				r,
+				BoardSize,
+			)
+		}
+		for c, letter := range row {
+			if letter != '.' && letter != ' ' {
+				meaning := letter
+				score := 0
+				// Uppercase letters represent
+				// blank tiles that have been assigned a letter;
+				// convert these to lowercase letters and
+				// give them a score of 0
+				if unicode.IsUpper(letter) {
+					meaning = unicode.ToLower(letter)
+					letter = '?'
+				} else {
+					score = tileSet.Scores[letter]
+				}
+				if !tileSet.Contains(letter) {
+					return nil, fmt.Errorf("Invalid letter '%c' at %v,%v.", letter, r, c)
+				}
+				t := &Tile{
+					Letter:  letter,
+					Meaning: meaning,
+					Score:   score,
+				}
+				if ok := board.PlaceTile(r, c, t); !ok {
+					// Should not happen, and if it does, it's a serious bug,
+					// so no point in continuing
+					panic(fmt.Sprintf("Square already occupied: %v,%v", r, c))
+				}
+			}
+		}
+	}
+	return board, nil
+}
+
 // Handle an incoming /moves request
 func HandleMovesRequest(w http.ResponseWriter, req MovesRequest) {
 	// Set the board type, dictionary and tile set
@@ -168,59 +223,10 @@ func HandleMovesRequest(w http.ResponseWriter, req MovesRequest) {
 		return
 	}
 
-	if len(req.Board) != BoardSize {
-		msg := fmt.Sprintf("Invalid board. Must be %v rows.\n", BoardSize)
-		http.Error(w, msg, http.StatusBadRequest)
-		return
-	}
-
-	board, err := NewBoard(boardType)
+	board, err := boardFromRows(boardType, req.Board, tileSet)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("Unsupported board type: %v", boardType), http.StatusBadRequest)
+		http.Error(w, err.Error()+"\n", http.StatusBadRequest)
 		return
-	}
-	for r, rowString := range req.Board {
-		row := []rune(rowString)
-		if len(row) != BoardSize {
-			msg := fmt.Sprintf(
-				"Invalid board row (#%v). Must be %v characters long.\n",
-				r,
-				BoardSize,
-			)
-			http.Error(w, msg, http.StatusBadRequest)
-			return
-		}
-		for c, letter := range row {
-			if letter != '.' && letter != ' ' {
-				meaning := letter
-				score := 0
-				// Uppercase letters represent
-				// blank tiles that have been assigned a letter;
-				// convert these to lowercase letters and
-				// give them a score of 0
-				if unicode.IsUpper(letter) {
-					meaning = unicode.ToLower(letter)
-					letter = '?'
-				} else {
-					score = tileSet.Scores[letter]
-				}
-				if !tileSet.Contains(letter) {
-					msg := fmt.Sprintf("Invalid letter '%c' at %v,%v.\n", letter, r, c)
-					http.Error(w, msg, http.StatusBadRequest)
-					return
-				}
-				t := &Tile{
-					Letter:  letter,
-					Meaning: meaning,
-					Score:   score,
-				}
-				if ok := board.PlaceTile(r, c, t); !ok {
-					// Should not happen, and if it does, it's a serious bug,
-					// so no point in continuing
-					panic(fmt.Sprintf("Square already occupied: %v,%v", r, c))
-				}
-			}
-		}
 	}
 
 	// The board must either be empty or have a tile in the start square
